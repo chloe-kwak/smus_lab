@@ -1,0 +1,239 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'SageMaker Catalog 구독 시 자동 테이블 이동'
+
+Resources:
+  # Lambda 실행 역할
+  SubscriptionMoverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CatalogSubscriptionMoverRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SubscriptionMoverPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # STS 권한 추가
+              - Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource: 'arn:aws:iam::XXXXXXXXXXXX:role/datazone_usr_role_XXXXXXXXXX_XXXXXXXXXX'
+              # Glue 권한
+              - Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:CreateTable
+                  - glue:DeleteTable
+                  - glue:UpdateTable
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:CreateDatabase
+                  - lakeformation:GetDataAccess
+                  - lakeformation:GrantPermissions
+                  - lakeformation:BatchGrantPermissions
+                Resource: '*'
+              # DataZone 권한
+              - Effect: Allow
+                Action:
+                  - datazone:GetAsset
+                  - datazone:GetSubscription
+                  - datazone:ListAssets
+                  - datazone:GetListing
+                Resource: '*'
+
+  # 구독 기반 테이블 이동 Lambda
+  CatalogSubscriptionMoverFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: catalog-subscription-table-mover
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt SubscriptionMoverRole.Arn
+      Timeout: 300
+      MemorySize: 512
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import os
+          from typing import Dict
+
+          # DataZone 프로젝트 역할 assume
+          sts = boto3.client('sts')
+          assumed_role = sts.assume_role(
+              RoleArn='arn:aws:iam::XXXXXXXXXXXX:role/datazone_usr_role_XXXXXXXXXX_XXXXXXXXXX',
+              RoleSessionName='lambda-glue-access'
+          )
+          
+          credentials = assumed_role['Credentials']
+          glue = boto3.client('glue',
+              aws_access_key_id=credentials['AccessKeyId'],
+              aws_secret_access_key=credentials['SecretAccessKey'],
+              aws_session_token=credentials['SessionToken']
+          )
+          datazone = boto3.client('datazone')
+
+          def get_subscription_target_database(subscription_info: Dict) -> str:
+              # analytic_project_XXXXXXXXXX -> insurance_db로 이동
+              return "insurance_db"
+
+          def ensure_target_database_exists(database_name: str, project_info: Dict):
+              try:
+                  glue.get_database(Name=database_name)
+                  print(f"Database already exists: {database_name}")
+              except glue.exceptions.EntityNotFoundException:
+                  database_input = {
+                      'Name': database_name,
+                      'Description': f"Auto-created for subscription",
+                      'Parameters': {
+                          'created_by': 'catalog_subscription_automation'
+                      }
+                  }
+                  glue.create_database(DatabaseInput=database_input)
+                  print(f"Created database: {database_name}")
+
+          def move_subscribed_table(source_db: str, table_name: str, target_db: str):
+              try:
+                  response = glue.get_table(DatabaseName=source_db, Name=table_name)
+                  table = response['Table']
+                  
+                  table_input = {
+                      'Name': table['Name'],
+                      'StorageDescriptor': table['StorageDescriptor'],
+                      'PartitionKeys': table.get('PartitionKeys', []),
+                      'TableType': table.get('TableType', 'EXTERNAL_TABLE'),
+                      'Parameters': {
+                          **table.get('Parameters', {}),
+                          'subscribed_from': source_db,
+                          'subscription_moved': 'true'
+                      }
+                  }
+                  
+                  if 'Description' in table:
+                      table_input['Description'] = table['Description']
+                  
+                  # 기존 테이블이 있으면 삭제 후 재생성 (업데이트 지원)
+                  try:
+                      glue.get_table(DatabaseName=target_db, Name=table_name)
+                      print(f"Table {table_name} already exists in {target_db}, updating...")
+                      glue.delete_table(DatabaseName=target_db, Name=table_name)
+                  except glue.exceptions.EntityNotFoundException:
+                      print(f"Creating new table {table_name} in {target_db}")
+                  
+                  glue.create_table(DatabaseName=target_db, TableInput=table_input)
+                  glue.delete_table(DatabaseName=source_db, Name=table_name)
+                  
+                  print(f"Moved subscribed table: {source_db}.{table_name} -> {target_db}.{table_name}")
+                  return True
+                  
+              except Exception as e:
+                  print(f"Error moving table {table_name}: {str(e)}")
+                  return False
+
+          def lambda_handler(event, context):
+              try:
+                  domain_id = "dzd_XXXXXXXXXX"
+                  
+                  print("=== EVENT RECEIVED ===")
+                  print(json.dumps(event, indent=2, default=str))
+                  
+                  if event.get('source') != 'aws.datazone':
+                      return {'statusCode': 400, 'body': 'Not a DataZone event'}
+                  
+                  if event.get('detail-type') != 'Subscription Grant Completed':
+                      return {'statusCode': 400, 'body': 'Not a subscription grant completed event'}
+                  
+                  # 간단한 테스트: analytic_project_XXXXXXXXXX의 모든 테이블을 insurance_db로 이동
+                  source_db = 'analytic_project_XXXXXXXXXX'
+                  target_db = 'insurance_db'
+                  
+                  # Target database 생성
+                  ensure_target_database_exists(target_db, {})
+                  
+                  # 모든 테이블 이동
+                  try:
+                      print(f"Attempting to get tables from database: {source_db}")
+                      response = glue.get_tables(DatabaseName=source_db)
+                      tables = response.get('TableList', [])
+                      print(f"Found {len(tables)} tables: {[t['Name'] for t in tables]}")
+                  except Exception as e:
+                      print(f"Error getting tables from {source_db}: {str(e)}")
+                      return {
+                          'statusCode': 500,
+                          'body': json.dumps({'error': f'Failed to get tables: {str(e)}'})
+                      }
+                  
+                  moved_tables = []
+                  for table in tables:
+                      table_name = table['Name']
+                      if move_subscribed_table(source_db, table_name, target_db):
+                          moved_tables.append(table_name)
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': f'Moved {len(moved_tables)} tables',
+                          'moved_tables': moved_tables,
+                          'source_database': source_db,
+                          'target_database': target_db
+                      })
+                  }
+                  
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps({'error': str(e)})
+                  }
+
+  # EventBridge Rule - DataZone 구독 승인 이벤트
+  DataZoneSubscriptionRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: datazone-subscription-granted
+      Description: Trigger when DataZone subscription grant is completed
+      EventPattern:
+        source:
+          - aws.datazone
+        detail-type:
+          - Subscription Grant Completed
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt CatalogSubscriptionMoverFunction.Arn
+          Id: SubscriptionMoverTarget
+
+  # Lambda 권한 - EventBridge 호출 허용
+  SubscriptionEventPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CatalogSubscriptionMoverFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DataZoneSubscriptionRule.Arn
+
+  # CloudWatch Log Group
+  SubscriptionMoverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${CatalogSubscriptionMoverFunction}'
+      RetentionInDays: 14
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the subscription mover Lambda function
+    Value: !GetAtt CatalogSubscriptionMoverFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LambdaArn'
+  
+  EventRuleArn:
+    Description: ARN of the EventBridge rule
+    Value: !GetAtt DataZoneSubscriptionRule.Arn

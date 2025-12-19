@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "datazone.amazonaws.com"
+      },
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "arn:aws:iam::XXXXXXXXXXXX:role/CatalogSubscriptionMoverRole",
+          "arn:aws:sts::211125635935:assumed-role/AWSDataZoneConnectors-Ser-ServiceLambdaFunctionServ-tDJN6D1nsyaq/ConnectorsECRServiceLambda"
+        ]
+      },
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession"
+      ]
+    }
+  ]
+}
