@@ -36,8 +36,14 @@ SageMaker Catalog 구독 승인
 - **트리거 조건**: 구독 승인 완료 시
 
 ### 3. 권한 구조
-- Lambda 역할이 DataZone 프로젝트 역할을 assume
-- DataZone 프로젝트 역할이 실제 Glue 테이블 작업 수행
+- **Lambda 역할** (`CatalogSubscriptionMoverRole`)이 **DataZone 프로젝트 역할**을 assume
+- **DataZone 프로젝트 역할** (`datazone_usr_role_XXXXXXXXXX_XXXXXXXXXX`)이 실제 Glue 테이블 작업 수행
+- **Lake Formation**을 통한 세밀한 권한 제어
+
+**권한 흐름:**
+```
+Lambda 실행 → DataZone 프로젝트 역할 Assume → Glue 테이블 조회/생성/삭제
+```
 - Lake Formation을 통한 세밀한 권한 제어
 
 ## 파일 구조
